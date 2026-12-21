@@ -1,0 +1,30 @@
+schema = 1
+project = "caiw"
+
+[render]
+render_schema = 3
+
+[checks.caiw-test]
+kind = "commands"
+commands = [
+  ["cargo", "test", "--locked"],
+  ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
+  ["cargo", "fmt", "--all", "--", "--check"],
+]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["caiw-test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# The caiw release is one static Linux binary (x86_64, musl), built only when a release is dispatched; promotion adds SHA256SUMS.
+# The tag is caiw-v<version>.
+[checks.caiw-release-build]
+kind = "commands"
+commands = [["bash", ".ci/caiw-release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[publish]

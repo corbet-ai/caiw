@@ -26,6 +26,19 @@ Each weight set is a directory containing `weights.toml` and its declared payloa
 
 Verification (`WeightSet::verify`) is offline and streams each payload file to check byte size and SHA-256 digest without loading weights into memory.
 
+## Commands
+
+The binary is `caiw`. The store root is always declared by the caller (`--store DIR`): the tool hard-codes no store path, host name or home directory, and it never downloads weights. Paths are echoed as given, never canonicalised or home-expanded.
+
+| Command | Flags | What it does |
+|---|---|---|
+| `caiw list` | `--store DIR [--json]` | Inventories the immediate subdirectories of `DIR` holding a `weights.toml`. A set whose manifest does not parse is reported on stderr (`caiw: skip <id>: <error>`) and omitted. The `status` column is a stat-only check: `present` when every declared payload file exists, else `missing` (no hashing). Text table columns: `id model format quant files bytes status`; `--json` gives `{"store", "sets": [...]}` sorted by `id`. |
+| `caiw check` | `--store DIR [--set ID] [--json]` | Verifies one set (or every set, sorted by id) with `WeightSet::verify`. One `MISMATCH <id> <path> <problem>` line per mismatch (problem ∈ `missing`/`size`/`digest`). An unknown `--set` id is an error. `--json` gives `{"ok", "sets": [{"id", "mismatches": [{"path", "problem"}]}]}`. |
+| `caiw info` | `--store DIR --set ID [--json]` | Prints one set's declared fields (`key = value` lines, per-file `path`/`sha256`/`bytes`, declared total). No hashing. |
+| `caiw add` | `--store DIR --from DIR [--force]` | Registers an existing set directory: it must parse and its files must verify clean (otherwise refused, with the mismatch lines on stderr). The whole directory is copied to `<store>/<id>/` (plain recursive file copy). Refused if the destination exists, unless `--force` replaces only that destination. The store is created if missing. |
+
+Exit codes: `0` success, `1` error (bad arguments, missing store, unknown set, refused add), `2` usage (no subcommand prints help to stderr), `3` verification failed (`check` found a mismatch). Errors go to stderr as `caiw: <context>: <error>`.
+
 ## Build and checks
 
 ```sh

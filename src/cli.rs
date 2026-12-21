@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+//! Command implementations behind the `caiw` binary: `list`, `check`, `add`, `info`.
+//!
+//! Every command receives the store root from its caller: this module never
+//! hard-codes a store path, a host name or a home directory, and it never
+//! downloads weights.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use serde_json::{Value, json};
+
+use crate::manifest::WeightSet;
+
+/// Exit code returned when verification finds at least one mismatch.
+pub const EXIT_VERIFY_FAILED: i32 = 3;
+
+/// `caiw list --store DIR [--json]`: inventory the declared sets in a store.
+pub fn list(store: &Path, json_output: bool) -> anyhow::Result<i32> {
+    let sets = store_sets(store)?;
+    if json_output {
+        let entries: Vec<Value> = sets.iter().map(set_summary_json).collect();
+        let doc = json!({
+            "store": store.display().to_string(),
+            "sets": entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        let rows: Vec<Vec<String>> = sets
+            .iter()
+            .map(|set| {
+                vec![
+                    set.id.clone(),
+                    set.model.clone(),
+                    set.format.clone(),
+                    set.quant.clone(),
+                    set.files.len().to_string(),
+                    set.total_bytes().to_string(),
+                    presence(set).to_string(),
+                ]
+            })
+            .collect();
+        print!(
+            "{}",
+            render(
+                &["id", "model", "format", "quant", "files", "bytes", "status"],
+                &rows
+            )
+        );
+    }
+    Ok(0)
+}
+
+/// `caiw check --store DIR [--set ID] [--json]`: verify payloads, exit 3 on mismatch.
+pub fn check(store: &Path, set_id: Option<&str>, json_output: bool) -> anyhow::Result<i32> {
+    let sets: Vec<WeightSet> = match set_id {
+        Some(id) => vec![find_set(store, id)?],
+        None => store_sets(store)?,
+    };
+
+    let mut results: Vec<(&WeightSet, Vec<crate::manifest::Mismatch>)> = Vec::new();
+    let mut mismatched_sets = 0usize;
+    let mut total_mismatches = 0usize;
+    for set in &sets {
+        let mismatches = set.verify();
+        if !mismatches.is_empty() {
+            mismatched_sets += 1;
+            total_mismatches += mismatches.len();
+        }
+        results.push((set, mismatches));
+    }
+    let ok = total_mismatches == 0;
+
+    if json_output {
+        let entries: Vec<Value> = results
+            .iter()
+            .map(|(set, mismatches)| {
+                let mismatches: Vec<Value> = mismatches
+                    .iter()
+                    .map(|m| json!({"path": &m.path, "problem": &m.problem}))
+                    .collect();
+                json!({"id": &set.id, "mismatches": mismatches})
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": ok, "sets": entries}))?
+        );
+    } else {
+        for (set, mismatches) in &results {
+            for m in mismatches {
+                println!("MISMATCH {} {} {}", set.id, m.path, m.problem);
+            }
+        }
+        if ok {
+            println!("ok: {} set(s) verified", sets.len());
+        } else {
+            println!("failed: {total_mismatches} mismatch(es) across {mismatched_sets} set(s)");
+        }
+    }
+
+    Ok(if ok { 0 } else { EXIT_VERIFY_FAILED })
+}
+
+/// `caiw info --store DIR --set ID [--json]`: print one set's declared fields.
+pub fn info(store: &Path, set_id: &str, json_output: bool) -> anyhow::Result<i32> {
+    let set = find_set(store, set_id)?;
+    if json_output {
+        let files: Vec<Value> = set
+            .files
+            .iter()
+            .map(|f| json!({"path": &f.path, "sha256": &f.sha256, "bytes": f.bytes}))
+            .collect();
+        let doc = json!({
+            "id": &set.id,
+            "model": &set.model,
+            "vendor": &set.vendor,
+            "format": &set.format,
+            "quant": &set.quant,
+            "license": &set.license,
+            "private": set.private,
+            "source": &set.source,
+            "files": files,
+            "bytes": set.total_bytes(),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        println!("id = {}", set.id);
+        println!("model = {}", set.model);
+        println!("vendor = {}", set.vendor);
+        println!("format = {}", set.format);
+        println!("quant = {}", set.quant);
+        println!("license = {}", set.license);
+        println!("private = {}", set.private);
+        println!("source = {}", set.source);
+        println!("files = {}", set.files.len());
+        println!("bytes = {}", set.total_bytes());
+        for f in &set.files {
+            println!("file.path = {}", f.path);
+            println!("file.sha256 = {}", f.sha256);
+            println!("file.bytes = {}", f.bytes);
+        }
+    }
+    Ok(0)
+}
+
+/// `caiw add --store DIR --from DIR [--force]`: verify then copy a set into a store.
+pub fn add(store: &Path, from: &Path, force: bool) -> anyhow::Result<i32> {
+    let set =
+        WeightSet::load(from).with_context(|| format!("load source set {}", from.display()))?;
+
+    let mismatches = set.verify();
+    if !mismatches.is_empty() {
+        for m in &mismatches {
+            eprintln!("MISMATCH {} {} {}", set.id, m.path, m.problem);
+        }
+        bail!(
+            "set '{}' does not verify ({} mismatch(es)); not added",
+            set.id,
+            mismatches.len()
+        );
+    }
+
+    // The manifest guarantees `id` is a plain `[a-z0-9_-]+` name, so the
+    // destination is exactly one directory below the store root.
+    let dest = store.join(&set.id);
+    if dest.exists() {
+        if !force {
+            bail!(
+                "destination already exists: {} (use --force to replace)",
+                dest.display()
+            );
+        }
+        remove_destination(store, &dest)?;
+    }
+
+    fs::create_dir_all(store)
+        .with_context(|| format!("create store directory {}", store.display()))?;
+    copy_tree(from, &dest)
+        .with_context(|| format!("copy {} to {}", from.display(), dest.display()))?;
+
+    println!(
+        "added {} ({} bytes, {} files)",
+        set.id,
+        set.total_bytes(),
+        set.files.len()
+    );
+    Ok(0)
+}
+
+/// Load every immediate subdirectory of `store` that holds a `weights.toml`,
+/// sorted by id. A set whose manifest fails to parse is reported and skipped.
+pub fn store_sets(store: &Path) -> anyhow::Result<Vec<WeightSet>> {
+    let entries =
+        fs::read_dir(store).with_context(|| format!("read store directory {}", store.display()))?;
+    let mut sets = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read entry in {}", store.display()))?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join("weights.toml").is_file() {
+            continue;
+        }
+        match WeightSet::load(&path) {
+            Ok(set) => sets.push(set),
+            Err(err) => {
+                let id = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("<invalid>");
+                eprintln!("caiw: skip {id}: {err:#}");
+            }
+        }
+    }
+    sets.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(sets)
+}
+
+/// Load one set by id from the store; an unknown id is a plain error (exit 1).
+pub fn find_set(store: &Path, id: &str) -> anyhow::Result<WeightSet> {
+    if !is_plain_id(id) {
+        bail!("unknown set {id}");
+    }
+    let dir = store.join(id);
+    if dir.is_dir() && dir.join("weights.toml").is_file() {
+        return WeightSet::load(&dir);
+    }
+    if !store.is_dir() {
+        bail!("store directory {} does not exist", store.display());
+    }
+    bail!("unknown set {id}")
+}
+
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Stat-only presence: every declared payload file exists (no hashing).
+fn presence(set: &WeightSet) -> &'static str {
+    if set
+        .files
+        .iter()
+        .all(|entry| set.dir.join(&entry.path).is_file())
+    {
+        "present"
+    } else {
+        "missing"
+    }
+}
+
+fn set_summary_json(set: &WeightSet) -> Value {
+    json!({
+        "id": &set.id,
+        "model": &set.model,
+        "vendor": &set.vendor,
+        "format": &set.format,
+        "quant": &set.quant,
+        "license": &set.license,
+        "private": set.private,
+        "source": &set.source,
+        "files": set.files.len(),
+        "bytes": set.total_bytes(),
+        "status": presence(set),
+    })
+}
+
+/// Remove only the destination directory this command resolved inside `store`.
+fn remove_destination(store: &Path, dest: &Path) -> anyhow::Result<()> {
+    if dest.parent() != Some(store) {
+        bail!("refusing to remove {}", dest.display());
+    }
+    let meta = fs::symlink_metadata(dest)
+        .with_context(|| format!("inspect existing destination {}", dest.display()))?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(dest)
+            .with_context(|| format!("remove existing destination {}", dest.display()))?;
+    } else {
+        fs::remove_file(dest)
+            .with_context(|| format!("remove existing destination {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Plain recursive copy: create directories, `fs::copy` each file.
+fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(to).with_context(|| format!("create directory {}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("read directory {}", from.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", from.display()))?;
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            fs::copy(&path, &target)
+                .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A plain text table: left aligned columns separated by two spaces.
+///
+/// Copied from `cai`'s `src/table.rs` (corbet-ai/cai) to keep the house text
+/// layout without adding a table crate.
+pub fn render(header: &[&str], rows: &[Vec<String>]) -> String {
+    let cols = header.len();
+    let mut width: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate().take(cols) {
+            width[i] = width[i].max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cells: Vec<&str>| {
+        let mut s = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                s.push_str("  ");
+            }
+            s.push_str(cell);
+            if i + 1 < cols {
+                for _ in cell.chars().count()..width[i] {
+                    s.push(' ');
+                }
+            }
+        }
+        out.push_str(s.trim_end());
+        out.push('\n');
+    };
+    line(header.to_vec());
+    for row in rows {
+        line(row.iter().map(String::as_str).collect());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_aligns_columns_and_trims_the_end() {
+        let t = render(
+            &["a", "bb"],
+            &[vec!["xxx".into(), "1".into()], vec!["y".into(), "".into()]],
+        );
+        assert_eq!(t, "a    bb\nxxx  1\ny\n");
+    }
+}

@@ -165,7 +165,33 @@ pub fn add(store: &Path, from: &Path, force: bool) -> anyhow::Result<i32> {
     // The manifest guarantees `id` is a plain `[a-z0-9_-]+` name, so the
     // destination is exactly one directory below the store root.
     let dest = store.join(&set.id);
-    if dest.exists() {
+    let canon_from = resolve_for_compare(from);
+    let canon_dest = resolve_for_compare(&dest);
+    if canon_dest == canon_from {
+        bail!(
+            "refusing to add set '{}': source and destination resolve to the same directory {}",
+            set.id,
+            from.display()
+        );
+    }
+    if canon_dest.starts_with(&canon_from) {
+        bail!(
+            "refusing to add set '{}': destination {} is inside source {}",
+            set.id,
+            dest.display(),
+            from.display()
+        );
+    }
+    if canon_from.starts_with(&canon_dest) {
+        bail!(
+            "refusing to add set '{}': source {} is inside destination {}",
+            set.id,
+            from.display(),
+            dest.display()
+        );
+    }
+
+    if dest.symlink_metadata().is_ok() {
         if !force {
             bail!(
                 "destination already exists: {} (use --force to replace)",
@@ -282,6 +308,63 @@ fn remove_destination(store: &Path, dest: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("remove existing destination {}", dest.display()))?;
     }
     Ok(())
+}
+
+/// Resolve `path` for overlap comparison. Existing components are canonicalized
+/// to collapse symlinks and `.`/`..`; any missing tail is appended normalized so a
+/// not-yet-created destination still compares by path.
+fn resolve_for_compare(path: &Path) -> std::path::PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = abs.clone();
+    loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut out = canon;
+            for comp in tail.iter().rev() {
+                canon_push_normalized(&mut out, comp.as_os_str());
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name() else {
+            return normalize_lexically(&abs);
+        };
+        tail.push(name.to_os_string());
+        if !probe.pop() {
+            return normalize_lexically(&abs);
+        }
+    }
+}
+
+fn normalize_lexically(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canon_push_normalized(base: &mut std::path::PathBuf, comp: &std::ffi::OsStr) {
+    use std::ffi::OsStr;
+    if comp == OsStr::new(".") {
+        return;
+    }
+    if comp == OsStr::new("..") {
+        let _ = base.pop();
+        return;
+    }
+    base.push(comp);
 }
 
 /// Plain recursive copy: create directories, `fs::copy` each file.

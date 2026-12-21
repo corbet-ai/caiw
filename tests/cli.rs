@@ -240,3 +240,190 @@ fn info_and_unknown_set() {
     let out = run(&["info", "--store", store.to_str().unwrap(), "--set", "nope"]);
     assert_eq!(exit_code(&out), 1);
 }
+
+#[test]
+fn add_refuses_same_directory_source_and_dest() {
+    let tmp = TempDir::new().expect("tempdir");
+    // Store root contains the set directory named by its id, so
+    // `store.join(id) == from` — the data-loss case from review.
+    let store = tmp.path().join("store");
+    let src_set = store.join("demo-model-q4");
+    fs::create_dir_all(&src_set).expect("create source set dir");
+    let payload = src_set.join("model.gguf");
+    fs::write(&payload, PAYLOAD).expect("write source payload");
+    let (sha256, bytes) = WeightSet::digest_of(&payload).expect("digest_of");
+    let files =
+        format!("[[files]]\npath = \"model.gguf\"\nsha256 = \"{sha256}\"\nbytes = {bytes}\n");
+    fs::write(
+        src_set.join("weights.toml"),
+        manifest_toml("demo-model-q4", "gguf", &files),
+    )
+    .expect("write source manifest");
+
+    let out = run(&[
+        "add",
+        "--store",
+        store.to_str().unwrap(),
+        "--from",
+        src_set.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        1,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("same directory") || combined.contains("source and destination"),
+        "combined: {combined}"
+    );
+    // The source must be intact (no silent data loss).
+    assert_eq!(
+        fs::read(&payload).expect("read payload after refused add"),
+        PAYLOAD
+    );
+    assert!(
+        src_set.join("weights.toml").is_file(),
+        "manifest must remain after refused add"
+    );
+}
+
+#[test]
+fn add_refuses_dest_inside_source() {
+    let tmp = TempDir::new().expect("tempdir");
+    let src_set = make_source_set(tmp.path());
+    // Placing the store inside the source would make copy_tree recurse forever.
+    let nested_store = src_set.join("nested-store");
+
+    let out = run(&[
+        "add",
+        "--store",
+        nested_store.to_str().unwrap(),
+        "--from",
+        src_set.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        1,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("inside source") || combined.contains("source and destination"),
+        "combined: {combined}"
+    );
+    // Source must still be intact.
+    assert_eq!(
+        fs::read(src_set.join("model.gguf")).expect("read payload"),
+        PAYLOAD
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_force_replaces_dangling_symlink_dest() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().expect("tempdir");
+    let src_set = make_source_set(tmp.path());
+    let dst = tmp.path().join("dst-store");
+    fs::create_dir_all(&dst).expect("create store");
+    // Dangling symlink at the destination path.
+    let dangling = dst.join("demo-model-q4");
+    symlink(dst.join("no-such-target"), &dangling).expect("create dangling symlink");
+    assert!(dangling.symlink_metadata().is_ok());
+    assert!(!dangling.exists());
+
+    let out = run(&[
+        "add",
+        "--store",
+        dst.to_str().unwrap(),
+        "--from",
+        src_set.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = run(&["check", "--store", dst.to_str().unwrap()]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn check_set_json_and_info_json() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    make_store(&store);
+
+    // check --set valid
+    let out = run(&[
+        "check",
+        "--store",
+        store.to_str().unwrap(),
+        "--set",
+        "demo-model-q4",
+    ]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("ok:"), "stdout: {}", stdout(&out));
+
+    // check --set unknown
+    let out = run(&["check", "--store", store.to_str().unwrap(), "--set", "nope"]);
+    assert_eq!(exit_code(&out), 1, "stdout: {}", stdout(&out));
+
+    // check --json
+    let out = run(&["check", "--store", store.to_str().unwrap(), "--json"]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse check json");
+    assert_eq!(doc["ok"], true);
+    let sets = doc["sets"].as_array().expect("sets array");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0]["id"], "demo-model-q4");
+    assert_eq!(sets[0]["mismatches"].as_array().unwrap().len(), 0);
+
+    // info --json
+    let out = run(&[
+        "info",
+        "--store",
+        store.to_str().unwrap(),
+        "--set",
+        "demo-model-q4",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse info json");
+    assert_eq!(info["id"], "demo-model-q4");
+    assert_eq!(info["format"], "gguf");
+    assert_eq!(info["private"], false);
+    assert_eq!(info["files"].as_array().unwrap().len(), 1);
+    assert_eq!(info["files"][0]["path"], "model.gguf");
+}
+
+#[test]
+fn list_reports_missing_payload_status() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    make_store(&store);
+    // Remove the payload but leave the manifest: list is stat-only.
+    fs::remove_file(store.join("demo-model-q4").join("model.gguf")).expect("remove payload");
+
+    let out = run(&["list", "--store", store.to_str().unwrap()]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("demo-model-q4"), "stdout: {text}");
+    assert!(text.contains("missing"), "stdout: {text}");
+
+    let out = run(&["list", "--store", store.to_str().unwrap(), "--json"]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse list json");
+    let sets = doc["sets"].as_array().expect("sets array");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0]["status"], "missing");
+}

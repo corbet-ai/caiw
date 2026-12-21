@@ -216,6 +216,9 @@ fn validate_entry_path(id: &str, path: &str) -> anyhow::Result<()> {
     if path.contains('\\') {
         bail!("weight set '{id}': field 'files.path' must not contain backslashes");
     }
+    if path.contains("//") {
+        bail!("weight set '{id}': field 'files.path' must not contain '//'");
+    }
     if path.starts_with('/') || path.ends_with('/') || Path::new(path).is_absolute() {
         bail!("weight set '{id}': field 'files.path' must be a relative file path");
     }

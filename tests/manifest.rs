@@ -145,7 +145,12 @@ fn rejects_absolute_and_parent_paths() {
     let id = "bad-paths-set";
     let (_root, dir) = make_set_dir(id);
 
-    for bad_path in ["/etc/model.gguf", "../escape.gguf", r"sub\model.gguf"] {
+    for bad_path in [
+        "/etc/model.gguf",
+        "../escape.gguf",
+        r"sub\model.gguf",
+        "sub//a.gguf",
+    ] {
         let files = format!(
             "[[files]]\npath = '{bad_path}'\nsha256 = \"{}\"\nbytes = 4\n",
             dummy_digest()

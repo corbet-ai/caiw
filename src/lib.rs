@@ -5,5 +5,3 @@
 
 pub mod cli;
 pub mod manifest;
-
-pub const CRATE_NAME: &str = "caiw";

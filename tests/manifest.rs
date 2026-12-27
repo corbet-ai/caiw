@@ -99,8 +99,10 @@ fn rejects_unknown_field() {
         "[[files]]\npath = \"model.gguf\"\nsha256 = \"{}\"\nbytes = 4\n",
         dummy_digest()
     );
-    let mut text = manifest_toml(id, "demo/model", "gguf", None, &files);
-    text.push_str("unexpected_top_level = true\n");
+    let text = format!(
+        "unexpected_top_level = true\n{}",
+        manifest_toml(id, "demo/model", "gguf", None, &files)
+    );
 
     assert_err_names_id(WeightSet::parse(&dir, &text), id, "unknown top-level field");
 

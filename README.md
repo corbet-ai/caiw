@@ -34,10 +34,10 @@ The binary is `caiw`. The store root is always declared by the caller (`--store 
 |---|---|---|
 | `caiw list` | `--store DIR [--json]` | Inventories the immediate subdirectories of `DIR` holding a `weights.toml`. A set whose manifest does not parse is reported on stderr (`caiw: skip <id>: <error>`) and omitted. The `status` column is a stat-only check: `present` when every declared payload file exists, else `missing` (no hashing). Text table columns: `id model format quant files bytes status`; `--json` gives `{"store", "sets": [...]}` sorted by `id`. |
 | `caiw check` | `--store DIR [--set ID] [--json]` | Verifies one set (or every set, sorted by id) with `WeightSet::verify`. One `MISMATCH <id> <path> <problem>` line per mismatch (problem ∈ `missing`/`size`/`digest`). An unknown `--set` id is an error. A set with a broken manifest cannot be verified: the check fails with exit `1`. `--json` gives `{"ok", "sets": [{"id", "mismatches": [{"path", "problem"}]}]}`, and without `--set` also `"broken": [{"id", "error"}]` when a manifest is broken. |
-| `caiw info` | `--store DIR --set ID [--json]` | Prints one set's declared fields (`key = value` lines, per-file `path`/`sha256`/`bytes`, declared total). No hashing. |
+| `caiw info` | `--store DIR --set ID [--json]` | Prints one set's declared fields (`key = value` lines, per-file `file.path`/`file.sha256`/`file.bytes`, declared total). No hashing. |
 | `caiw add` | `--store DIR --from DIR [--force]` | Registers an existing set directory: it must parse and its files must verify clean (otherwise refused, with the mismatch lines on stderr). The whole directory is copied to `<store>/<id>/` (plain recursive file copy). Refused if the destination exists, unless `--force` replaces only that destination. The store is created if missing. |
 
-Exit codes: `0` success; `1` error (missing store, unknown set, refused add, and `check` meeting a broken manifest, also when another set has a mismatch); `2` wrong usage (bad or missing arguments; no subcommand prints help to stderr); `3` verification failed (`check` found a mismatch). Errors go to stderr as `caiw: <context>: <error>`.
+Exit codes: `0` success; `1` error (missing store, unknown set, refused add, and `check` meeting a broken manifest, also when another set has a mismatch); `2` wrong usage (bad or missing arguments; no subcommand prints help to stderr); `3` verification failed (`check` found a mismatch). Errors go to stderr as `caiw: <error>`.
 
 ## Build and checks
 

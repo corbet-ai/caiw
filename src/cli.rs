@@ -447,7 +447,7 @@ fn resolve_for_compare(path: &Path) -> std::path::PathBuf {
         if let Ok(canon) = probe.canonicalize() {
             let mut out = canon;
             for comp in tail.iter().rev() {
-                canon_push_normalized(&mut out, comp.as_os_str());
+                out.push(comp);
             }
             return out;
         }
@@ -455,9 +455,7 @@ fn resolve_for_compare(path: &Path) -> std::path::PathBuf {
             return normalize_lexically(&abs);
         };
         tail.push(name.to_os_string());
-        if !probe.pop() {
-            return normalize_lexically(&abs);
-        }
+        probe.pop();
     }
 }
 
@@ -473,18 +471,6 @@ fn normalize_lexically(path: &Path) -> std::path::PathBuf {
         }
     }
     out
-}
-
-fn canon_push_normalized(base: &mut std::path::PathBuf, comp: &std::ffi::OsStr) {
-    use std::ffi::OsStr;
-    if comp == OsStr::new(".") {
-        return;
-    }
-    if comp == OsStr::new("..") {
-        let _ = base.pop();
-        return;
-    }
-    base.push(comp);
 }
 
 /// Plain recursive copy: create directories, `fs::copy` each file.

@@ -5,13 +5,16 @@
 //! hard-codes a store path, a host name or a home directory, and it never
 //! downloads weights.
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
 use crate::manifest::WeightSet;
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Exit code returned when verification finds at least one mismatch.
 pub const EXIT_VERIFY_FAILED: i32 = 3;
@@ -191,20 +194,59 @@ pub fn add(store: &Path, from: &Path, force: bool) -> anyhow::Result<i32> {
         );
     }
 
-    if dest.symlink_metadata().is_ok() {
-        if !force {
-            bail!(
-                "destination already exists: {} (use --force to replace)",
-                dest.display()
-            );
-        }
-        remove_destination(store, &dest)?;
-    }
-
     fs::create_dir_all(store)
         .with_context(|| format!("create store directory {}", store.display()))?;
-    copy_tree(from, &dest)
-        .with_context(|| format!("copy {} to {}", from.display(), dest.display()))?;
+    let staging_root = store.join(".caiw-staging");
+    fs::create_dir_all(&staging_root)
+        .with_context(|| format!("create staging directory {}", staging_root.display()))?;
+
+    let lock_path = staging_root.join(format!("{}.lock", set.id));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open lock file {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("lock set '{}'", set.id))?;
+
+    if dest.symlink_metadata().is_ok() && !force {
+        bail!(
+            "destination already exists: {} (use --force to replace)",
+            dest.display()
+        );
+    }
+
+    let staging = create_unique_dir(&staging_root, &format!("{}.new", set.id))?;
+    if let Err(err) = copy_tree(from, &staging)
+        .with_context(|| format!("copy {} to {}", from.display(), dest.display()))
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    if dest.symlink_metadata().is_ok() {
+        let backup = unique_path(&staging_root, &format!("{}.old", set.id));
+        if let Err(err) = fs::rename(&dest, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err)
+                .with_context(|| format!("move existing destination {} aside", dest.display()));
+        }
+        if let Err(err) = fs::rename(&staging, &dest) {
+            let _ = fs::rename(&backup, &dest);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err)
+                .with_context(|| format!("install staged set '{}' at {}", set.id, dest.display()));
+        }
+        remove_path(&backup)
+            .with_context(|| format!("remove replaced destination {}", backup.display()))?;
+    } else if let Err(err) = fs::rename(&staging, &dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err)
+            .with_context(|| format!("install staged set '{}' at {}", set.id, dest.display()));
+    }
 
     println!(
         "added {} ({} bytes, {} files)",
@@ -293,19 +335,41 @@ fn set_summary_json(set: &WeightSet) -> Value {
     })
 }
 
-/// Remove only the destination directory this command resolved inside `store`.
-fn remove_destination(store: &Path, dest: &Path) -> anyhow::Result<()> {
-    if dest.parent() != Some(store) {
-        bail!("refusing to remove {}", dest.display());
+fn unique_path(root: &Path, prefix: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{prefix}.{pid}.{seq}"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
     }
-    let meta = fs::symlink_metadata(dest)
-        .with_context(|| format!("inspect existing destination {}", dest.display()))?;
+}
+
+fn create_unique_dir(root: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
+    let pid = std::process::id();
+    loop {
+        let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{prefix}.{pid}.{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create staging directory {}", candidate.display()));
+            }
+        }
+    }
+}
+
+/// Remove a backup directory or file created under the staging area.
+fn remove_path(path: &Path) -> anyhow::Result<()> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("inspect path {}", path.display()))?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(dest)
-            .with_context(|| format!("remove existing destination {}", dest.display()))?;
+        fs::remove_dir_all(path).with_context(|| format!("remove directory {}", path.display()))?;
     } else {
-        fs::remove_file(dest)
-            .with_context(|| format!("remove existing destination {}", dest.display()))?;
+        fs::remove_file(path).with_context(|| format!("remove file {}", path.display()))?;
     }
     Ok(())
 }

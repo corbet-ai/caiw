@@ -427,3 +427,134 @@ fn list_reports_missing_payload_status() {
     assert_eq!(sets.len(), 1);
     assert_eq!(sets[0]["status"], "missing");
 }
+
+#[cfg(unix)]
+#[test]
+fn add_force_preserves_existing_on_copy_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dst = tmp.path().join("dst-store");
+    let src1 = make_source_set(tmp.path());
+    let out = run(&[
+        "add",
+        "--store",
+        dst.to_str().unwrap(),
+        "--from",
+        src1.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+
+    // Second source with a different valid payload plus an unreadable extra file
+    // so load/verify pass and copy_tree fails partway through.
+    let src2_parent = tmp.path().join("src2");
+    fs::create_dir_all(&src2_parent).expect("create src2 parent");
+    let src2 = src2_parent.join("demo-model-q4");
+    fs::create_dir_all(&src2).expect("create src2 dir");
+    let v2_payload = b"version-two-payload";
+    let p2 = src2.join("model.gguf");
+    fs::write(&p2, v2_payload).expect("write v2 payload");
+    let (sha256, bytes) = WeightSet::digest_of(&p2).expect("digest_of");
+    let files =
+        format!("[[files]]\npath = \"model.gguf\"\nsha256 = \"{sha256}\"\nbytes = {bytes}\n");
+    fs::write(
+        src2.join("weights.toml"),
+        manifest_toml("demo-model-q4", "gguf", &files),
+    )
+    .expect("write v2 manifest");
+    let extra = src2.join("unreadable.tmp");
+    fs::write(&extra, b"secret").expect("write extra file");
+    let mut perms = fs::metadata(&extra).expect("metadata").permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&extra, perms).expect("chmod 000");
+
+    let out = run(&[
+        "add",
+        "--store",
+        dst.to_str().unwrap(),
+        "--from",
+        src2.to_str().unwrap(),
+        "--force",
+    ]);
+
+    // Restore permissions before assertions so TempDir can always clean up.
+    let mut restore = fs::metadata(&extra).expect("metadata").permissions();
+    restore.set_mode(0o644);
+    let _ = fs::set_permissions(&extra, restore);
+
+    assert_eq!(
+        exit_code(&out),
+        1,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read(dst.join("demo-model-q4").join("model.gguf")).expect("read existing payload"),
+        PAYLOAD,
+        "existing verified destination must survive a failed --force copy"
+    );
+    let check = run(&["check", "--store", dst.to_str().unwrap()]);
+    assert_eq!(exit_code(&check), 0, "stderr: {}", stderr(&check));
+}
+
+#[test]
+fn add_concurrent_same_id_without_force_allows_only_one() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dst = tmp.path().join("dst-store");
+    let src = tmp.path().join("demo-model-q4");
+    fs::create_dir_all(&src).expect("create src");
+    let mut files_toml = String::new();
+    for i in 0..8 {
+        let name = format!("shard-{i:02}.gguf");
+        let p = src.join(&name);
+        let data = vec![i as u8; 4096];
+        fs::write(&p, &data).expect("write shard");
+        let (sha256, bytes) = WeightSet::digest_of(&p).expect("digest_of");
+        files_toml.push_str(&format!(
+            "[[files]]\npath = \"{name}\"\nsha256 = \"{sha256}\"\nbytes = {bytes}\n"
+        ));
+    }
+    fs::write(
+        src.join("weights.toml"),
+        manifest_toml("demo-model-q4", "gguf", &files_toml),
+    )
+    .expect("write manifest");
+
+    let c1 = Command::new(env!("CARGO_BIN_EXE_caiw"))
+        .args([
+            "add",
+            "--store",
+            dst.to_str().unwrap(),
+            "--from",
+            src.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn first add");
+    let c2 = Command::new(env!("CARGO_BIN_EXE_caiw"))
+        .args([
+            "add",
+            "--store",
+            dst.to_str().unwrap(),
+            "--from",
+            src.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn second add");
+
+    let o1 = c1.wait_with_output().expect("wait first");
+    let o2 = c2.wait_with_output().expect("wait second");
+    let mut codes = [exit_code(&o1), exit_code(&o2)];
+    codes.sort();
+    assert_eq!(
+        codes,
+        [0, 1],
+        "expected one ok and one refused, got {codes:?}"
+    );
+    let check = run(&["check", "--store", dst.to_str().unwrap()]);
+    assert_eq!(exit_code(&check), 0, "stderr: {}", stderr(&check));
+}

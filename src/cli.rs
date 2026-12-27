@@ -55,11 +55,12 @@ pub fn list(store: &Path, json_output: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// `caiw check --store DIR [--set ID] [--json]`: verify payloads, exit 3 on mismatch.
+/// `caiw check --store DIR [--set ID] [--json]`: verify payloads. Exit 1 when a
+/// manifest is broken (that set was not verified), else 3 on a mismatch.
 pub fn check(store: &Path, set_id: Option<&str>, json_output: bool) -> anyhow::Result<i32> {
-    let sets: Vec<WeightSet> = match set_id {
-        Some(id) => vec![find_set(store, id)?],
-        None => store_sets(store)?,
+    let (sets, broken) = match set_id {
+        Some(id) => (vec![find_set(store, id)?], Vec::new()),
+        None => scan_store(store)?,
     };
 
     let mut results: Vec<(&WeightSet, Vec<crate::manifest::Mismatch>)> = Vec::new();
@@ -73,7 +74,7 @@ pub fn check(store: &Path, set_id: Option<&str>, json_output: bool) -> anyhow::R
         }
         results.push((set, mismatches));
     }
-    let ok = total_mismatches == 0;
+    let ok = total_mismatches == 0 && broken.is_empty();
 
     if json_output {
         let entries: Vec<Value> = results
@@ -86,10 +87,14 @@ pub fn check(store: &Path, set_id: Option<&str>, json_output: bool) -> anyhow::R
                 json!({"id": &set.id, "mismatches": mismatches})
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"ok": ok, "sets": entries}))?
-        );
+        let mut doc = json!({"ok": ok, "sets": entries});
+        if !broken.is_empty() {
+            doc["broken"] = broken
+                .iter()
+                .map(|(id, error)| json!({"id": id, "error": error}))
+                .collect();
+        }
+        println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         for (set, mismatches) in &results {
             for m in mismatches {
@@ -99,11 +104,22 @@ pub fn check(store: &Path, set_id: Option<&str>, json_output: bool) -> anyhow::R
         if ok {
             println!("ok: {} set(s) verified", sets.len());
         } else {
-            println!("failed: {total_mismatches} mismatch(es) across {mismatched_sets} set(s)");
+            if total_mismatches > 0 {
+                println!("failed: {total_mismatches} mismatch(es) across {mismatched_sets} set(s)");
+            }
+            if !broken.is_empty() {
+                println!("failed: {} broken manifest(s)", broken.len());
+            }
         }
     }
 
-    Ok(if ok { 0 } else { EXIT_VERIFY_FAILED })
+    Ok(if !broken.is_empty() {
+        1
+    } else if ok {
+        0
+    } else {
+        EXIT_VERIFY_FAILED
+    })
 }
 
 /// `caiw info --store DIR --set ID [--json]`: print one set's declared fields.
@@ -260,16 +276,54 @@ pub fn add(store: &Path, from: &Path, force: bool) -> anyhow::Result<i32> {
 /// Load every immediate subdirectory of `store` that holds a `weights.toml`,
 /// sorted by id. A set whose manifest fails to parse is reported and skipped.
 pub fn store_sets(store: &Path) -> anyhow::Result<Vec<WeightSet>> {
+    Ok(scan_store(store)?.0)
+}
+
+/// Id and error of each set whose manifest does not load.
+type Broken = Vec<(String, String)>;
+
+/// Inspect `<dir>/weights.toml`. Returns `Ok(false)` only when the manifest
+/// entry is absent (`NotFound`); returns `Ok(true)` when it resolves to a
+/// regular file; returns `Err` for any other error (such as `EACCES`, dangling
+/// or looping symlinks) or a non-regular file (such as a directory).
+fn has_manifest(dir: &Path) -> anyhow::Result<bool> {
+    let manifest = dir.join("weights.toml");
+    match fs::symlink_metadata(&manifest) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect weights manifest {}", manifest.display()));
+        }
+    }
+    let meta = fs::metadata(&manifest)
+        .with_context(|| format!("inspect weights manifest {}", manifest.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "weights manifest {} is not a regular file",
+            manifest.display()
+        );
+    }
+    Ok(true)
+}
+
+fn scan_store(store: &Path) -> anyhow::Result<(Vec<WeightSet>, Broken)> {
     let entries =
         fs::read_dir(store).with_context(|| format!("read store directory {}", store.display()))?;
     let mut sets = Vec::new();
+    let mut broken = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("read entry in {}", store.display()))?;
         let path = entry.path();
-        if !path.is_dir() || !path.join("weights.toml").is_file() {
+        if !path.is_dir() {
             continue;
         }
-        match WeightSet::load(&path) {
+        let loaded = match has_manifest(&path) {
+            Ok(false) => continue,
+            Ok(true) => WeightSet::load(&path),
+            Err(err) => Err(err),
+        };
+        match loaded {
             Ok(set) => sets.push(set),
             Err(err) => {
                 let id = path
@@ -277,11 +331,13 @@ pub fn store_sets(store: &Path) -> anyhow::Result<Vec<WeightSet>> {
                     .and_then(|name| name.to_str())
                     .unwrap_or("<invalid>");
                 eprintln!("caiw: skip {id}: {err:#}");
+                broken.push((id.to_string(), format!("{err:#}")));
             }
         }
     }
     sets.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(sets)
+    broken.sort();
+    Ok((sets, broken))
 }
 
 /// Load one set by id from the store; an unknown id is a plain error (exit 1).
@@ -290,7 +346,7 @@ pub fn find_set(store: &Path, id: &str) -> anyhow::Result<WeightSet> {
         bail!("unknown set {id}");
     }
     let dir = store.join(id);
-    if dir.is_dir() && dir.join("weights.toml").is_file() {
+    if dir.is_dir() && has_manifest(&dir)? {
         return WeightSet::load(&dir);
     }
     if !store.is_dir() {

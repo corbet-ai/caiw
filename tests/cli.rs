@@ -118,6 +118,7 @@ fn check_ok_then_tamper_fails() {
     let tmp = TempDir::new().expect("tempdir");
     let store = tmp.path().join("store");
     make_store(&store);
+    fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
     let payload = store.join("demo-model-q4").join("model.gguf");
 
     let out = run(&["check", "--store", store.to_str().unwrap()]);
@@ -378,6 +379,8 @@ fn check_set_json_and_info_json() {
     let out = run(&["check", "--store", store.to_str().unwrap(), "--set", "nope"]);
     assert_eq!(exit_code(&out), 1, "stdout: {}", stdout(&out));
 
+    fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+
     // check --json
     let out = run(&["check", "--store", store.to_str().unwrap(), "--json"]);
     assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
@@ -557,4 +560,198 @@ fn add_concurrent_same_id_without_force_allows_only_one() {
     );
     let check = run(&["check", "--store", dst.to_str().unwrap()]);
     assert_eq!(exit_code(&check), 0, "stderr: {}", stderr(&check));
+}
+
+#[test]
+fn check_fails_on_a_broken_manifest() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    make_store(&store);
+    let dir = store.to_str().unwrap();
+
+    let out = run(&["check", "--store", dir]);
+    assert_eq!(exit_code(&out), 1, "stdout: {}", stdout(&out));
+    assert!(!stdout(&out).contains("ok:"), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("broken-set"));
+
+    let out = run(&["check", "--store", dir, "--json"]);
+    assert_eq!(exit_code(&out), 1);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse check json");
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["broken"][0]["id"], "broken-set");
+    assert_eq!(doc["sets"][0]["id"], "demo-model-q4");
+
+    let out = run(&["check", "--store", dir, "--set", "broken-set"]);
+    assert_eq!(exit_code(&out), 1);
+
+    // A mismatch elsewhere does not hide that one set was never verified.
+    fs::write(store.join("demo-model-q4").join("model.gguf"), b"x").expect("tamper");
+    assert_eq!(exit_code(&run(&["check", "--store", dir])), 1);
+
+    assert_eq!(exit_code(&run(&["check"])), 2, "wrong usage");
+}
+
+#[test]
+fn check_skips_plain_subdirs_and_accepts_symlinked_manifest() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    make_store(&store);
+    fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+    fs::create_dir_all(store.join("notes")).expect("create plain subdir");
+    let dir = store.to_str().unwrap();
+
+    let out = run(&["check", "--store", dir, "--json"]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse check json");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["sets"].as_array().unwrap().len(), 1);
+    assert!(doc.get("broken").is_none(), "json: {doc}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = store.join("symlink-set");
+        fs::create_dir_all(&sym_dir).expect("create symlink-set dir");
+        let payload = sym_dir.join("model.gguf");
+        fs::write(&payload, PAYLOAD).expect("write payload");
+        let (sha256, bytes) = WeightSet::digest_of(&payload).expect("digest_of");
+        let files =
+            format!("[[files]]\npath = \"model.gguf\"\nsha256 = \"{sha256}\"\nbytes = {bytes}\n");
+        let real_manifest = tmp.path().join("symlink-set.toml");
+        fs::write(&real_manifest, manifest_toml("symlink-set", "gguf", &files))
+            .expect("write real manifest");
+        symlink(&real_manifest, sym_dir.join("weights.toml")).expect("symlink manifest");
+
+        let out = run(&["check", "--store", dir]);
+        assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("ok: 2 set(s) verified"),
+            "stdout: {}",
+            stdout(&out)
+        );
+        let out = run(&["check", "--store", dir, "--set", "symlink-set"]);
+        assert_eq!(exit_code(&out), 0, "stderr: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn check_fails_on_uncheckable_manifests() {
+    let assert_broken = |store: &Path, id: &str| {
+        let dir = store.to_str().unwrap();
+        let out = run(&["check", "--store", dir]);
+        assert_eq!(exit_code(&out), 1, "{id}: stdout: {}", stdout(&out));
+        assert!(
+            !stdout(&out).contains("ok:"),
+            "{id}: stdout: {}",
+            stdout(&out)
+        );
+        assert!(stderr(&out).contains(id), "{id}: stderr: {}", stderr(&out));
+
+        let out = run(&["check", "--store", dir, "--json"]);
+        assert_eq!(exit_code(&out), 1, "{id}: stdout: {}", stdout(&out));
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse check json");
+        assert_eq!(doc["ok"], false, "{id}: json: {doc}");
+        assert_eq!(doc["broken"][0]["id"], id, "{id}: json: {doc}");
+
+        let out = run(&["check", "--store", dir, "--set", id]);
+        assert_eq!(exit_code(&out), 1, "{id}: stdout: {}", stdout(&out));
+        assert!(
+            !stderr(&out).contains("unknown set"),
+            "{id}: stderr: {}",
+            stderr(&out)
+        );
+    };
+
+    // Case 1: weights.toml is a directory.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = tmp.path().join("store");
+        make_store(&store);
+        fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+        fs::create_dir_all(store.join("broken-dir").join("weights.toml"))
+            .expect("create weights.toml dir");
+        assert_broken(&store, "broken-dir");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Case 2: weights.toml is a dangling symlink.
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let store = tmp.path().join("store");
+            make_store(&store);
+            fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+            let bad = store.join("broken-dangling");
+            fs::create_dir_all(&bad).expect("create broken-dangling dir");
+            symlink(tmp.path().join("missing.toml"), bad.join("weights.toml"))
+                .expect("create dangling symlink");
+            assert_broken(&store, "broken-dangling");
+        }
+
+        // Case 3: weights.toml is a symlink loop.
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let store = tmp.path().join("store");
+            make_store(&store);
+            fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+            let bad = store.join("broken-loop");
+            fs::create_dir_all(&bad).expect("create broken-loop dir");
+            symlink("weights.toml", bad.join("weights.toml")).expect("create looping symlink");
+            assert_broken(&store, "broken-loop");
+        }
+
+        // Case 4: unsearchable subdirectory (EACCES).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let store = tmp.path().join("store");
+            make_store(&store);
+            fs::remove_dir_all(store.join("broken-set")).expect("remove broken set");
+            let bad = store.join("broken-eacces");
+            fs::create_dir_all(&bad).expect("create broken-eacces dir");
+            let mut perms = fs::metadata(&bad).expect("metadata").permissions();
+            perms.set_mode(0o000);
+            fs::set_permissions(&bad, perms).expect("chmod 000");
+            // Root reads a locked folder all the same, so there is nothing to show.
+            if fs::read_dir(&bad).is_ok() {
+                return;
+            }
+
+            let dir = store.to_str().unwrap();
+            let out_text = run(&["check", "--store", dir]);
+            let out_json = run(&["check", "--store", dir, "--json"]);
+            let out_set = run(&["check", "--store", dir, "--set", "broken-eacces"]);
+
+            // Restore permissions before assertions so TempDir can always clean up.
+            let mut restore = fs::metadata(&bad).expect("metadata").permissions();
+            restore.set_mode(0o755);
+            let _ = fs::set_permissions(&bad, restore);
+
+            assert_eq!(exit_code(&out_text), 1, "stdout: {}", stdout(&out_text));
+            assert!(
+                !stdout(&out_text).contains("ok:"),
+                "stdout: {}",
+                stdout(&out_text)
+            );
+            assert!(
+                stderr(&out_text).contains("broken-eacces"),
+                "stderr: {}",
+                stderr(&out_text)
+            );
+
+            assert_eq!(exit_code(&out_json), 1, "stdout: {}", stdout(&out_json));
+            let doc: serde_json::Value =
+                serde_json::from_slice(&out_json.stdout).expect("parse check json");
+            assert_eq!(doc["ok"], false, "json: {doc}");
+            assert_eq!(doc["broken"][0]["id"], "broken-eacces", "json: {doc}");
+
+            assert_eq!(exit_code(&out_set), 1, "stdout: {}", stdout(&out_set));
+            assert!(
+                !stderr(&out_set).contains("unknown set"),
+                "stderr: {}",
+                stderr(&out_set)
+            );
+        }
+    }
 }
